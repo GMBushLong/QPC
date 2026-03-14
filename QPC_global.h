@@ -11,6 +11,8 @@
 #include <functional>
 #include <windows.h>
 #include <cmath>
+#include <mutex>
+#include <condition_variable>
 
 #include <QDebug>
 

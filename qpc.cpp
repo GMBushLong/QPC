@@ -29,66 +29,68 @@ bool QPC::start(int microseconds) {
     m_sampleCount = 0;
 
     m_worker = std::thread([this]() {
+
         workerThread();
     });
+    qDebug() << "MicrosecondTimer started with" << microseconds << "us";
+    return true;
+}
 
-    // Windows 平台特定的线程优化
+void QPC::setupThreadProperties() {
 #ifdef Q_OS_WIN
     try {
-        HANDLE threadHandle = reinterpret_cast<HANDLE>(m_worker.native_handle());
+        HANDLE threadHandle = GetCurrentThread();  // 获取当前线程的伪句柄
 
-        // 设置高优先级
+        // 2. 设置优先级
         if (!SetThreadPriority(threadHandle, THREAD_PRIORITY_TIME_CRITICAL)) {
-            qWarning() << "Failed to set thread priority. Error:" << GetLastError();
-            // 降级尝试普通高优先级
+            // 降级尝试
             SetThreadPriority(threadHandle, THREAD_PRIORITY_HIGHEST);
         }
-
-        // CPU 亲和性（绑定到特定核心）
         SYSTEM_INFO sysInfo;
         GetSystemInfo(&sysInfo);
-        int numProcessors = sysInfo.dwNumberOfProcessors;
 
-        if (numProcessors > 1) {
-            // 选择除第一个核心外的其他核心
-            DWORD_PTR affinityMask = 1 << 1;  // 第二个CPU核心
+        if (sysInfo.dwNumberOfProcessors > 1) {
+            DWORD_PTR affinityMask = 1 << 1;  // CPU核心1
+
+            // 直接设置，不需要复制句柄
             DWORD_PTR previousMask = SetThreadAffinityMask(threadHandle, affinityMask);
             if (previousMask == 0) {
                 qWarning() << "Failed to set thread affinity. Error:" << GetLastError();
             }
         }
-
     } catch (...) {
         qWarning() << "Exception occurred while setting thread properties";
     }
 #elif defined(Q_OS_LINUX)
-    // Linux 平台设置
-    pthread_t threadId = m_worker.native_handle();
+    // Linux 平台设置保持不变
+    pthread_t threadId = pthread_self();
     struct sched_param param;
-    param.sched_priority = 99;  // Linux 实时优先级最高为99
+    param.sched_priority = 99;
 
     if (pthread_setschedparam(threadId, SCHED_FIFO, &param) != 0) {
         qWarning() << "Failed to set real-time priority. Need root privileges?";
     }
 
-    // Linux CPU 亲和性
     cpu_set_t cpuset;
     CPU_ZERO(&cpuset);
-    CPU_SET(1, &cpuset);  // 绑定到 CPU 1
+    CPU_SET(1, &cpuset);
 
     if (pthread_setaffinity_np(threadId, sizeof(cpu_set_t), &cpuset) != 0) {
         qWarning() << "Failed to set thread affinity";
     }
 #endif
-
-    qDebug() << "MicrosecondTimer started with" << microseconds << "us";
-    return true;
 }
 
 void QPC::stop() {
     if (!m_running) return;
 
     m_running = false;
+
+    {
+        std::unique_lock<std::mutex> lock(m_exitMutex);
+        m_exitCV.wait(lock, [this]() { return m_exitAcknowledged.load(); });
+    }
+
     if (m_worker.joinable()) {
         m_worker.join();
     }
@@ -99,6 +101,8 @@ void QPC::setInterval(int microseconds) {
 }
 
 void QPC::workerThread() {
+    setupThreadProperties();
+
     LARGE_INTEGER lastTime, currentTime;
     long long targetIntervalCount = static_cast<long long>(m_intervalUs * m_frequencyUs);
 
@@ -135,13 +139,17 @@ void QPC::workerThread() {
                 }
                 // < 100us 继续忙等待
             }
-        } while (elapsedCount < targetIntervalCount);
+        } while (elapsedCount < targetIntervalCount&& m_running);
 
         // 更新统计
         double actualUs = (currentTime.QuadPart - lastTime.QuadPart) / m_frequencyUs;
         updateStatistics(actualUs);
 
         lastTime = currentTime;
+    }
+    {
+        m_exitAcknowledged = true;
+        m_exitCV.notify_one();
     }
 }
 

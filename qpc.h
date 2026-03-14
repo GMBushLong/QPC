@@ -12,7 +12,10 @@ public:
 
     bool start(int microseconds);
     void stop();
-
+    static void destroy(QPC* obj) {
+        obj->stop();
+        delete obj;  // 在 DLL 内部 delete，保证堆匹配
+    }
     // 统计信息
     double getAverageInterval() const { return m_avgInterval; }
     double getMaxJitter() const { return m_maxJitter; }
@@ -27,7 +30,13 @@ public slots:
 
 private:
     void workerThread();
+    void setupThreadProperties();
     void updateStatistics(double actualInterval);
+
+    std::mutex m_exitMutex;
+    std::condition_variable m_exitCV;
+    std::atomic<bool> m_exitAcknowledged{false};
+
 
     std::atomic<bool> m_running{false};
     std::atomic<long long> m_intervalUs{1000};
